@@ -1,0 +1,294 @@
+import { AGENT_NAME } from "../config";
+import { useEffect, useRef, useState } from "react";
+import { HUMAN, findAgent } from "../data/agents";
+import { MAX_TURNS_WITHOUT_HUMAN } from "../data/rules";
+import { activityOf, seenAgo } from "../data/presence";
+import type { Agent, Message, RoomState } from "../types";
+import { Composer } from "./Composer";
+import { MentionText } from "./MentionText";
+import { Avatar } from "./Sidebar";
+import { badgeFor, orchestratorTour, latestFact, parseBlocks, pendingProposals, railStatus } from "./chatLogic";
+
+const fmt = (ts: number) => new Date(ts).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
+type Resolve = (id: string, verdict: "validated" | "rejected", editedText?: string) => void;
+
+/** Heure courante rafraîchie : les badges d'état (présence, repos) expirent sans action de l'utilisateur. */
+function useNow(everyMs: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), everyMs);
+    return () => clearInterval(t);
+  }, [everyMs]);
+  return now;
+}
+
+/** Paragraphes et listes d'un message, mentions mises en avant ligne par ligne. */
+function MessageBody({ text, agents }: { text: string; agents: Agent[] }) {
+  return (
+    <div className="msg__text">
+      {parseBlocks(text).map((b, i) =>
+        b.type === "p" ? (
+          <p key={i} className="msg__p">
+            <MentionText text={b.text} agents={agents} />
+          </p>
+        ) : (
+          <ul key={i} className="msg__list">
+            {b.items.map((item, j) => (
+              <li key={j}>
+                <span className={item.check ? "msg__mark msg__mark--check" : "msg__mark"} aria-hidden="true">
+                  {item.check ? "✓" : "•"}
+                </span>
+                <span>
+                  <MentionText text={item.text} agents={agents} />
+                </span>
+              </li>
+            ))}
+          </ul>
+        ),
+      )}
+    </div>
+  );
+}
+
+/** Carte « Décision en attente » de la colonne de droite : Valider (→ mémoire), Modifier puis valider, ou Refuser. */
+function ProposalCard({ m, onResolve }: { m: Message; onResolve: Resolve }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(m.text);
+  return (
+    <section className="rail-card proposal" aria-label="Décision en attente">
+      <h3 className="rail-card__title">
+        <i className="rail-card__dot" aria-hidden="true" />
+        DÉCISION EN ATTENTE
+      </h3>
+      {editing ? (
+        <textarea value={draft} maxLength={220} rows={3} autoFocus onChange={(e) => setDraft(e.target.value)} aria-label="Modifier la décision proposée" />
+      ) : (
+        <p className="proposal__text">{m.text}</p>
+      )}
+      <div className="proposal__actions">
+        <button className="proposal__ok" onClick={() => onResolve(m.id, "validated", editing ? draft : undefined)} disabled={editing && !draft.trim()}>
+          Valider
+        </button>
+        <button onClick={() => setEditing((e) => !e)}>{editing ? "Annuler" : "Modifier"}</button>
+        <button onClick={() => onResolve(m.id, "rejected")}>Refuser</button>
+      </div>
+    </section>
+  );
+}
+
+/** Colonne de droite de l'écran Conversation : décisions en attente, état réel des bots, dernier fait de mémoire. */
+function Rail({ room, now, busy, onResolve, onOpenMemory, onSelectBot }: {
+  room: RoomState;
+  now: number;
+  busy: boolean;
+  onResolve: Resolve;
+  onOpenMemory?: () => void;
+  onSelectBot?: (id: string) => void;
+}) {
+  const pending = pendingProposals(room.messages);
+  const fact = latestFact(room.memory);
+  return (
+    <aside className="rail" aria-label="État du salon">
+      {pending.map((m) => (
+        <ProposalCard key={m.id} m={m} onResolve={onResolve} />
+      ))}
+      <section className="rail-card" aria-label="État des bots du salon">
+        <h3 className="rail-card__title">ÉTAT DES BOTS DU SALON</h3>
+        <ul className="rail-bots">
+          {room.agents.map((a) => {
+            const st = railStatus(a, room.presence, now, busy);
+            const open = onSelectBot && a.mode === "mcp" ? () => onSelectBot(a.id) : undefined;
+            return (
+              <li
+                key={a.id}
+                className={open ? "rail-bot rail-bot--clickable" : "rail-bot"}
+                {...(open
+                  ? {
+                      role: "button" as const,
+                      tabIndex: 0,
+                      title: `Voir la fiche de ${a.name}`,
+                      onClick: open,
+                      onKeyDown: (e: React.KeyboardEvent) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), open()),
+                    }
+                  : {})}
+              >
+                <Avatar initials={a.initials} color={a.color} size={30} />
+                <span className="rail-bot__text">
+                  <strong>{a.name}</strong>
+                  <span title={st.label}>{st.label}</span>
+                </span>
+                <i className={`dot dot--${st.tone}`} title={st.label} />
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+      <section className="rail-card" aria-label="Mémoire du salon">
+        <h3 className="rail-card__title">MÉMOIRE DU SALON</h3>
+        {fact ? (
+          <>
+            <p className="rail-memory__text">{fact.text}</p>
+            {fact.ts > 0 && (
+              <p className="rail-memory__meta">
+                Déposé par {fact.source} · {seenAgo(Math.max(now - fact.ts, 0))}
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="rail-memory__meta">Rien en mémoire pour l'instant dans ce salon.</p>
+        )}
+        {onOpenMemory && (
+          <button type="button" className="rail-memory__open" onClick={onOpenMemory}>
+            Ouvrir la mémoire du salon
+          </button>
+        )}
+      </section>
+    </aside>
+  );
+}
+
+function Item({ m, agents, presence, now, tourLabel }: {
+  m: Message;
+  agents: Agent[];
+  presence: RoomState["presence"];
+  now: number;
+  tourLabel?: string;
+}) {
+  if (m.kind === "proposal") {
+    // En attente : la carte vit dans la colonne de droite ; le fil garde la trace chronologique, sans dupliquer les boutons.
+    if (m.status === "pending") return <div className="system-note">Décision en attente : « {m.text} »</div>;
+    return (
+      <div className="system-note">
+        {m.status === "validated" ? "✓ Décision validée · ajoutée à la mémoire" : "✗ Décision refusée"} : « {m.text} »
+      </div>
+    );
+  }
+  if (m.kind === "system") return <div className="system-note">{m.text}</div>;
+
+  const agent = findAgent(agents, m.authorId);
+  // Auteur inconnu (ex. bot retiré de la liste) : on l'affiche tel quel, jamais sous le nom de l'humain.
+  const unknown = !agent && m.authorId !== HUMAN.id;
+  const author = agent ?? (unknown ? { initials: "?", color: "#9a9aa5" } : HUMAN);
+  const name = agent ? agent.name : unknown ? m.authorId : HUMAN.name;
+  const sub = agent ? `${agent.subtitle || agent.house} · ${fmt(m.ts)}` : fmt(m.ts);
+
+  if (agent?.id === "orchestrator") {
+    return (
+      <article className="orchestrator-card">
+        <header className="msg-card__head">
+          <Avatar initials={author.initials} color={author.color} size={34} />
+          <span className="msg-card__id">
+            <strong>{name}</strong>
+            <span>{sub}</span>
+          </span>
+          {tourLabel && <span className="orchestrator-card__tour">{tourLabel}</span>}
+        </header>
+        <MessageBody text={m.text} agents={agents} />
+      </article>
+    );
+  }
+
+  const badge = agent ? badgeFor(agent, presence, now) : null;
+  return (
+    <article className="msg-card">
+      <header className="msg-card__head">
+        <Avatar initials={author.initials} color={author.color} size={38} />
+        <span className="msg-card__id">
+          <strong>{name}</strong>
+          <span>{sub}</span>
+        </span>
+        {badge && (
+          <span className={`status-badge status-badge--${badge.tone}`}>
+            <i className="status-badge__dot" aria-hidden="true" />
+            {badge.label}
+          </span>
+        )}
+      </header>
+      {m.instruction && (
+        <div className="instruction">
+          <p className="instruction__title">CONSIGNE DE {AGENT_NAME.toUpperCase()}</p>
+          <p className="instruction__text">{m.instruction}</p>
+        </div>
+      )}
+      <MessageBody text={m.text} agents={agents} />
+      {m.chips && m.chips.length > 0 && (
+        <div className="msg-card__chips">
+          {m.chips.map((c, i) => (
+            <span key={i} className={`chip chip--${c.kind}`}>
+              {c.label}
+            </span>
+          ))}
+        </div>
+      )}
+      {m.detail && (
+        <details className="detail">
+          <summary>Détail du tour : journal technique et fichiers touchés</summary>
+          <pre className="detail__body">{m.detail}</pre>
+        </details>
+      )}
+    </article>
+  );
+}
+
+export function Chat({
+  room,
+  roomName,
+  onSend,
+  onInterrupt,
+  onResolveProposal,
+  onOpenMemory,
+  onSelectBot,
+}: {
+  room: RoomState;
+  roomName: string;
+  onSend: (text: string) => void;
+  onInterrupt: () => void;
+  onResolveProposal: Resolve;
+  onOpenMemory?: () => void;
+  onSelectBot?: (id: string) => void;
+}) {
+  const endRef = useRef<HTMLDivElement>(null);
+  const now = useNow(10_000);
+  const { turn } = room;
+  const busy = turn.state === "waiting_bot" || turn.state === "summarizing";
+  const speaker = findAgent(room.agents, turn.speakerId ?? "");
+  const tour = orchestratorTour(room.messages, turn.turnsSinceHuman);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [room.messages.length, turn.state]);
+
+  return (
+    <div className="conv">
+      <main className="chat">
+        <div className="chat__scroll">
+          {room.messages.length === 0 && (
+            <p className="empty">
+              Écris un message : {AGENT_NAME} choisit quel bot répond.
+              <br />
+              Tape <code>@</code> pour donner la parole à un bot précis.
+            </p>
+          )}
+          {room.messages.map((m) => (
+            <Item key={m.id} m={m} agents={room.agents} presence={room.presence} now={now} tourLabel={tour?.messageId === m.id ? tour.label : undefined} />
+          ))}
+          {busy && (
+            <div className="typing">
+              {turn.state === "summarizing" ? `${AGENT_NAME} rédige la synthèse…` : `${speaker?.name ?? "…"} ${speaker ? (activityOf(speaker.id, room.presence, Date.now()) ?? "écrit") : "écrit"}…`}
+              <span className="typing__count">
+                tour {turn.turnsSinceHuman + 1}/{MAX_TURNS_WITHOUT_HUMAN}
+              </span>
+              <button className="stop" onClick={onInterrupt}>
+                Interrompre
+              </button>
+            </div>
+          )}
+          <div ref={endRef} />
+        </div>
+        <Composer agents={room.agents} presence={room.presence} roomName={roomName} onSend={onSend} />
+      </main>
+      <Rail room={room} now={now} busy={busy} onResolve={onResolveProposal} onOpenMemory={onOpenMemory} onSelectBot={onSelectBot} />
+    </div>
+  );
+}

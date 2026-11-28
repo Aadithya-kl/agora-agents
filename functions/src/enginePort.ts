@@ -1,0 +1,84 @@
+import { adminDb } from "./admin.js";
+import { inRoom } from "./membership.js";
+import { contextFromData } from "./roomContext.js";
+import { TASK_STATUSES, type PlanOps, type PlanTask, type TaskStatus } from "./plan.js";
+import { IDLE_TURN, type BotInfo, type Msg, type RoomPort, type Turn } from "./engine.js";
+
+const asTurn = (raw: unknown): Turn => ({ ...IDLE_TURN, ...((raw as Partial<Turn> | undefined) ?? {}) });
+
+/** Le salon `roomId` du compte `uid`, vu par le moteur de Maestro. Mises à jour du tour par champs (jamais l'objet entier). */
+export function roomPort(roomId: string, uid: string): RoomPort {
+  const db = adminDb();
+  const ref = db.doc(`rooms/${roomId}`);
+
+  return {
+    async turn() {
+      return asTurn((await ref.get()).data()?.turn);
+    },
+
+    async update(fn) {
+      return db.runTransaction(async (tx) => {
+        const current = asTurn((await tx.get(ref)).data()?.turn);
+        const patch = fn(current);
+        if (!patch) return null;
+        tx.update(ref, Object.fromEntries(Object.entries(patch).map(([k, v]) => [`turn.${k}`, v])));
+        return { ...current, ...patch };
+      });
+    },
+
+    async messages(): Promise<Msg[]> {
+      const snap = await ref.collection("messages").orderBy("ts", "desc").limit(60).get();
+      return snap.docs
+        .reverse()
+        .map((d) => ({ id: d.id, authorId: String(d.data().authorId), kind: String(d.data().kind ?? "text"), text: String(d.data().text ?? ""), ts: Number(d.data().ts) || 0, chips: Array.isArray(d.data().chips) ? d.data().chips.map((c: { kind?: unknown; label?: unknown }) => ({ kind: String(c.kind), label: String(c.label) })) : undefined }));
+    },
+
+    async bots(): Promise<BotInfo[]> {
+      // Seulement les bots invités dans CE salon (liste `botIds` ; sans liste : tous les bots du compte).
+      const [snap, room] = await Promise.all([db.collection("bots").where("ownerUid", "==", uid).get(), ref.get()]);
+      const botIds = room.data()?.botIds;
+      return snap.docs.filter((d) => inRoom(botIds, d.id)).map((d) => ({ id: d.id, name: String(d.data().name ?? d.id), role: String(d.data().subtitle ?? ""), lastSeen: Number(d.data().lastSeen) || 0, activityTs: Number(d.data().activity?.ts) || 0, restUntil: Number(d.data().restUntil) || 0, restReason: String(d.data().restReason ?? "") }));
+    },
+
+    async post(m) {
+      await ref.collection("messages").add({ authorId: "orchestrator", kind: m.kind, text: m.text, ts: Date.now(), ...(m.status ? { status: m.status } : {}) });
+    },
+
+    async tasks(): Promise<PlanTask[]> {
+      const snap = await ref.collection("tasks").orderBy("createdAt").limit(60).get();
+      return snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: d.id,
+          title: String(x.title ?? ""),
+          owner: String(x.owner ?? "human"),
+          status: (TASK_STATUSES.includes(x.status) ? x.status : "todo") as TaskStatus,
+          branch: x.branch ? String(x.branch) : null,
+          updatedAt: Number(x.updatedAt) || 0,
+        };
+      });
+    },
+
+    async saveTasks(ops: PlanOps) {
+      const batch = db.batch();
+      const now = Date.now();
+      for (const t of ops.create) batch.set(ref.collection("tasks").doc(), { ...t, createdAt: now, updatedAt: now });
+      for (const u of ops.update) batch.update(ref.collection("tasks").doc(u.id), { ...u.patch, updatedAt: now });
+      await batch.commit();
+    },
+
+    async context() {
+      const raw = (await ref.get()).data()?.context;
+      return raw ? contextFromData(raw) : null;
+    },
+
+    async rules() {
+      const snap = await ref.collection("memory").orderBy("ts", "desc").limit(100).get();
+      return snap.docs.filter((d) => d.data().kind === "rule").map((d) => String(d.data().text)).slice(0, 10);
+    },
+
+    async addFact(f) {
+      await ref.collection("memory").add({ ...f, ts: Date.now() });
+    },
+  };
+}

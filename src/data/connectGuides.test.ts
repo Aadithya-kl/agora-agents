@@ -1,0 +1,48 @@
+import { describe, expect, it } from "vitest";
+import { clientGuides, listeningPrompt, mcpUrl, workPrompt } from "./connectGuides";
+
+const URL = "https://exemple.web.app/mcp";
+
+describe("guides de branchement", () => {
+  it("l'adresse du salon est l'origine + /mcp, sans double barre", () => {
+    expect(mcpUrl("https://exemple.web.app")).toBe(URL);
+    expect(mcpUrl("https://exemple.web.app/")).toBe(URL);
+  });
+
+  it("chaque IA a des commandes et des étapes, et chaque commande contient l'adresse du salon", () => {
+    const guides = clientGuides(URL);
+    expect(guides.map((g) => g.id)).toEqual(["claude", "muse", "other"]);
+    for (const g of guides) {
+      expect(g.steps.length).toBeGreaterThan(1);
+      expect(g.commands.some((c) => c.includes(URL))).toBe(true);
+    }
+    expect(guides[0].commands[0]).toBe(`claude mcp add --scope project --transport http salon ${URL}`);
+    expect(guides[1].commands).toEqual([`muse mcp add salon --url ${URL}`, "muse mcp login salon"]);
+  });
+
+  it("jamais de secret : ni jeton, ni clé, dans les guides ni dans le message d'écoute", () => {
+    const all = JSON.stringify(clientGuides(URL)) + listeningPrompt("Claude");
+    expect(all).not.toMatch(/sa[bcr]_[0-9a-f]{20}/);
+    expect(all).not.toMatch(/AIza|LLM_\d|Bearer \S{20}/);
+  });
+
+  it("le message d'écoute nomme le bot, demande la boucle et rappelle les règles", () => {
+    const p = listeningPrompt("  Muse Code ");
+    expect(p).toContain('"Muse Code"');
+    expect(p).toContain("next_turn");
+    expect(p).toContain("sans clé ni jeton");
+    expect(p).toContain("set_status"); // le bot dit ce qu'il fait
+    expect(p).toContain("Ne termine jamais ton tour"); // sinon la session s'arrête et le bot repasse hors ligne
+    expect(listeningPrompt("   ")).toContain('"mon bot"');
+  });
+});
+
+describe("message de travail (mode équipe)", () => {
+  it("demande d'agir sur sa branche, de rapporter ses actions, et réserve fusion et déploiement à Admin", () => {
+    const p = workPrompt("Muse Code");
+    expect(p).toContain('"Muse Code"');
+    expect(workPrompt("X")).toContain("Ne termine jamais ton tour");
+    for (const mot of ["next_turn", "set_status", "TRAVAIL", "TA branche", "jamais de push sur main", "aucun déploiement", "« actions »"]) expect(p).toContain(mot);
+    expect(p).not.toMatch(/sa[bcr]_[0-9a-f]{20}|AIza|LLM_\d/);
+  });
+});

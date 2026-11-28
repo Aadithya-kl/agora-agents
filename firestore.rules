@@ -1,0 +1,51 @@
+rules_version = '2';
+
+// Chaque compte ne voit et n'écrit que SES salons et SES bots (ownerUid = uid).
+// Les connexions de bots (oauth_*), les compteurs (users) et le reste ne sont jamais accessibles depuis le navigateur.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    match /rooms/{room} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 60;
+      allow read, delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      // Renommer reste possible, mais ni changer de propriétaire ni vider ou allonger le nom.
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 60
+        // Description et étiquette du salon : facultatives, bornées (comme dans src/data/roomMeta.ts).
+        && (!('description' in request.resource.data) || (request.resource.data.description is string && request.resource.data.description.size() <= 120))
+        && (!('tag' in request.resource.data) || (request.resource.data.tag is string && request.resource.data.tag.size() <= 20));
+
+      // messages, mémoire… : réservés au propriétaire du salon
+      match /{document=**} {
+        allow read, write: if signedIn()
+          && get(/databases/$(database)/documents/rooms/$(room)).data.ownerUid == request.auth.uid;
+      }
+    }
+
+    // Registre des bots : chacun lit les siens ; l'écriture se fait uniquement par les fonctions.
+    match /bots/{bot} {
+      allow read: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // État de l'orchestrateur / quota IA du compte : lecture seule pour lui.
+    match /users/{user} {
+      allow read: if signedIn() && request.auth.uid == user;
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

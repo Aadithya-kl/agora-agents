@@ -1,0 +1,164 @@
+import { signOut, type User } from "firebase/auth";
+import { useMemo, useState } from "react";
+import { useSession } from "./auth";
+import { Authorize } from "./components/Authorize";
+import { BotProfile } from "./components/BotProfile";
+import { Chat } from "./components/Chat";
+import { ConnectBot } from "./components/ConnectBot";
+import { PlanBoard } from "./components/PlanBoard";
+import { RoomMembers } from "./components/RoomMembers";
+import { Denied, Login } from "./components/Login";
+import { HUMAN_SOURCE, SidePanel } from "./components/SidePanel";
+import { RoomContextView } from "./components/RoomContextView";
+import { RoomHeader } from "./components/RoomHeader";
+import type { RoomTab } from "./components/roomTabsLogic";
+import { Sidebar } from "./components/Sidebar";
+import { auth } from "./firebase";
+import { interruptRoom, resolveProposal, sendHumanMessage } from "./data/actions";
+import { removeBot, renameBot, setBotRest } from "./data/botsApi";
+import { FirestoreRoomStore } from "./data/firestoreStore";
+import { createRoom, renameRoom, useRooms, type RoomInfo } from "./data/rooms";
+import { demoRooms, demoStore } from "./data/demo";
+import { useRoom, type RoomStore } from "./data/store";
+
+const USE_FIRESTORE = import.meta.env.VITE_USE_FIRESTORE === "true";
+
+const LOCAL_ROOMS: RoomInfo[] = demoRooms;
+
+/** Onglet ouvert au chargement : `?tab=contexte|skills|memoire` (pratique pour partager un lien vers un écran). */
+const initialTab = (): RoomTab => {
+  const t = new URLSearchParams(window.location.search).get("tab");
+  return t === "contexte" || t === "skills" || t === "memoire" ? t : "conversation";
+};
+
+/** Un salon : store propre (on repart de zéro à chaque changement de salon). */
+function Salon({ uid, rooms, room, onSelectRoom, onCreateRoom, onRenameRoom, account, onSignOut }: {
+  uid: string | null;
+  rooms: RoomInfo[];
+  room: RoomInfo;
+  onSelectRoom: (id: string) => void;
+  onCreateRoom?: (name: string, botIds: string[]) => Promise<void>;
+  onRenameRoom?: (roomId: string, name: string) => Promise<void>;
+  account: string;
+  onSignOut?: () => void;
+}) {
+  // Un store par salon. L'orchestrateur ne tourne pas ici : il est côté serveur et réagit aux messages du salon.
+  const store = useMemo<RoomStore>(() => (uid ? new FirestoreRoomStore(uid, room.id) : demoStore()), [uid, room.id]);
+  const state = useRoom(store);
+  const [connecting, setConnecting] = useState(false);
+  const [managing, setManaging] = useState(false);
+  const [planOpen, setPlanOpen] = useState(false);
+  const [profileBotId, setProfileBotId] = useState<string | null>(null);
+  const [tab, setTab] = useState<RoomTab>(initialTab);
+  const profileBot = state.agents.find((a) => a.id === profileBotId && a.mode === "mcp") ?? null;
+
+  return (
+    <div className="app">
+      <Sidebar
+        account={account}
+        rooms={rooms}
+        currentRoomId={room.id}
+        onSelectRoom={onSelectRoom}
+        onCreateRoom={onCreateRoom && ((name) => onCreateRoom(name, state.accountBots.map((b) => b.id)))}
+        onRenameRoom={onRenameRoom}
+        agents={state.agents}
+        turn={state.turn}
+        presence={state.presence}
+        onConnect={() => setConnecting(true)}
+        onManageBots={uid ? () => setManaging(true) : undefined}
+        onOpenPlan={() => setPlanOpen(true)}
+        taskCount={state.tasks.length}
+        onSelectBot={setProfileBotId}
+        onSignOut={onSignOut}
+      />
+      <div className="room-main">
+        <RoomHeader room={room} botCount={state.agents.filter((a) => a.id !== "orchestrator").length} tab={tab} onTab={setTab} onConnect={() => setConnecting(true)} />
+        <div className="room-tabpanel" role="tabpanel" id={`room-panel-${tab}`} aria-labelledby={`room-tab-${tab}`}>
+          {tab === "conversation" && <Chat room={state} roomName={room.name} onSend={(t) => sendHumanMessage(store, t)} onInterrupt={() => interruptRoom(store)} onResolveProposal={(id, v, t) => resolveProposal(store, id, v, t)} onOpenMemory={() => setTab("memoire")} onSelectBot={setProfileBotId} />}
+          {tab === "contexte" && <RoomContextView room={state} onSave={(input) => store.setRoomContext(input)} />}
+          {(tab === "skills" || tab === "memoire") && (
+            <SidePanel
+              room={state}
+              roomName={room.name}
+              view={tab === "skills" ? "skills" : "memory"}
+              onAdd={(text) => store.addFact({ text, source: HUMAN_SOURCE })}
+              onUpdate={(id, text) => store.updateFact(id, text)}
+              onRemove={(id) => store.removeFact(id)}
+              onAddSkill={(input) => store.addSkill(input)}
+              onUpdateSkill={(id, patch) => store.updateSkill(id, patch)}
+              onRemoveSkill={(id) => store.removeSkill(id)}
+              onTransferSkill={(id, owner) => store.transferSkill(id, owner)}
+            />
+          )}
+        </div>
+      </div>
+      {planOpen && (
+        <PlanBoard
+          tasks={state.tasks}
+          agents={state.agents}
+          roomName={room.name}
+          onAdd={(input) => store.addTask(input)}
+          onUpdate={(id, patch) => store.updateTask(id, patch)}
+          onRemove={(id) => store.removeTask(id)}
+          onClose={() => setPlanOpen(false)}
+        />
+      )}
+      {managing && <RoomMembers roomName={room.name} accountBots={state.accountBots} roomBotIds={state.roomBotIds} presence={state.presence} onChange={(ids) => store.setRoomBots(ids)} onClose={() => setManaging(false)} />}
+      {connecting && <ConnectBot agents={state.agents} presence={state.presence} messages={state.messages} roomName={room.name} onTest={(text) => sendHumanMessage(store, text)} onClose={() => setConnecting(false)} />}
+      {profileBot && (
+        <BotProfile
+          bot={profileBot}
+          agents={state.agents}
+          presence={state.presence}
+          messages={state.messages}
+          memory={state.memory}
+          skills={state.skills}
+          roomName={room.name}
+          roomBotIds={state.roomBotIds}
+          onTest={(text) => sendHumanMessage(store, text)}
+          onRename={(botId, name, subtitle) => renameBot(botId, name, subtitle)}
+          onRemove={(botId) => removeBot(botId)}
+          onRest={(botId, until, reason) => setBotRest(botId, until, reason)}
+          onClose={() => setProfileBotId(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Les salons du compte connecté : choix du salon courant et création. */
+function Workspace({ user }: { user: User }) {
+  const rooms = useRooms(user.uid);
+  const [roomId, setRoomId] = useState<string | null>(null);
+  if (!rooms) return <main className="gate"><p>Chargement de tes salons…</p></main>;
+  const current = rooms.find((r) => r.id === roomId) ?? rooms[0];
+  if (!current) return <main className="gate"><p>Préparation de ton premier salon…</p></main>;
+  return (
+    <Salon
+      key={current.id}
+      uid={user.uid}
+      rooms={rooms}
+      room={current}
+      onSelectRoom={setRoomId}
+      onCreateRoom={async (name, botIds) => setRoomId(await createRoom(user.uid, name, botIds))}
+      onRenameRoom={async (roomId, name) => void (await renameRoom(roomId, name, rooms.filter((r) => r.id !== roomId).map((r) => r.name)))}
+      account={user.email ?? "Mon espace"}
+      onSignOut={() => void signOut(auth)}
+    />
+  );
+}
+
+export default function App() {
+  if (!USE_FIRESTORE) return <Salon uid={null} rooms={LOCAL_ROOMS} room={LOCAL_ROOMS[0]} onSelectRoom={() => {}} account="Mode démo (rien n'est enregistré)" />;
+  return <Gate />;
+}
+
+function Gate() {
+  const session = useSession();
+  if (session.status === "loading") return <main className="gate"><p>Chargement…</p></main>;
+  if (session.status === "signedOut") return <Login />;
+  if (session.status === "denied") return <Denied email={session.user.email} onSignOut={() => void signOut(auth)} />;
+  // Le bot qui se branche arrive ici : on est connecté, on affiche l'autorisation.
+  if (window.location.pathname === "/authorize") return <Authorize />;
+  return <Workspace user={session.user} />;
+}

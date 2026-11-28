@@ -1,0 +1,13 @@
+import { describe, expect, it } from "vitest";
+import { demoStore } from "./demo";
+
+describe("demo mode", () => {
+  it("seeds a coherent room: every author, owner and role is a known participant", () => {
+    const s = demoStore(1_000_000_000_000).getSnapshot();
+    const ids = new Set([...s.agents.map((a) => a.id), "human"]);
+    for (const m of s.messages) expect(ids.has(m.authorId)).toBe(true);
+    for (const t of s.tasks) expect(ids.has(t.owner)).toBe(true);
+    for (const k of s.skills) expect(ids.has(k.owner)).toBe(true);
+    for (const id of Object.keys(s.context.roles)) expect(ids.has(id)).toBe(true);
+  });
+});

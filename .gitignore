@@ -1,0 +1,12 @@
+node_modules
+dist
+lib
+.env
+.env.*
+!.env.example
+.secret.local
+.firebase
+.firebaserc
+.mcp.json
+*.log
+.DS_Store

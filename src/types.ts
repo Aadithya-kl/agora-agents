@@ -1,0 +1,145 @@
+export type AgentMode = "driven" | "mcp";
+export type AgentStatus = "online" | "standby";
+
+/** Repos déclaré d'un bot (voir functions/src/rest.ts) : il ne reçoit plus la parole jusqu'à `until`. */
+export interface RestInfo {
+  /** Heure de fin du repos (ms epoch) */
+  until: number;
+  /** Raison du repos (« crédit épuisé »…) ; peut être vide */
+  reason: string;
+}
+
+export interface Agent {
+  id: string;
+  name: string;
+  /** Ex: "Meta · espaces, synthèse" */
+  subtitle: string;
+  /** Maison / éditeur, utilisé dans l'en-tête des messages */
+  house: string;
+  initials: string;
+  color: string;
+  status: AgentStatus;
+  /** driven = Maestro appelle le modèle ; mcp = le bot vient chercher son tour */
+  mode: AgentMode;
+  /** Repos déclaré sur sa fiche (registre) ; absent = pas de repos déclaré */
+  rest?: RestInfo | null;
+  /** Dernière demande de réveil / d'arrêt faite depuis le chat (le lanceur local y répond) ; absente = aucune. */
+  wake?: WakeInfo | null;
+}
+
+export type WakeState = "requested" | "started" | "stopped" | "failed";
+export interface WakeInfo {
+  action: "start" | "stop";
+  requestedAt: number;
+  state: WakeState;
+  error?: string;
+}
+
+/** file = fichier modifié · branch = branche · check = test ou vérification · delegation = tâche confiée · memory = fait déposé */
+export type ChipKind = "delegation" | "file" | "memory" | "branch" | "check";
+
+export interface Chip {
+  kind: ChipKind;
+  label: string;
+}
+
+export interface Message {
+  id: string;
+  /** id d'un Agent, "human" pour le propriétaire, "orchestrator" pour les notes système */
+  authorId: string;
+  kind: "text" | "system" | "proposal";
+  text: string;
+  chips?: Chip[];
+  /** Consigne de Maestro donnée à ce bot pour CE tour (bloc « Consigne de Maestro » de la carte du bot) */
+  instruction?: string;
+  /** Journal technique du tour joint par le bot (repliable sous son message) */
+  detail?: string;
+  /** Carte à valider (kind "proposal") : l'humain tranche */
+  status?: "pending" | "validated" | "rejected";
+  ts: number;
+}
+
+/** rule = règle durable · decision = décision validée · fact = fait · state = état (statut, synthèse). Absent sur les anciens faits : voir `kindOf`. */
+export type MemoryFactKind = "rule" | "decision" | "fact" | "state";
+
+export interface MemoryFact {
+  id: string;
+  text: string;
+  /** Provenance : qui a déposé ce fait */
+  source: string;
+  ts: number;
+  kind?: MemoryFactKind;
+}
+
+/** Fiche contexte d'un salon : reçue par chaque bot et par Maestro à chaque consigne. Propre au salon. */
+export interface RoomContext {
+  objective: string;
+  rules: string[];
+  /** id du bot → son rôle dans CE salon */
+  roles: Record<string, string>;
+  /** Dernière modification (ms epoch ; 0 = jamais) et auteur (« human » ou id d'un bot) */
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  /** Ce que la skill permet de faire, en une ou deux phrases */
+  description: string;
+  /** id de l'agent qui la détient ("human" pour Admin) ; « transférer » = changer ce champ */
+  owner: string;
+  ts: number;
+}
+
+/** États de la machine de Maestro : un seul bot parle à la fois. */
+export type TurnState = "idle" | "waiting_bot" | "waiting_human" | "summarizing";
+
+/** Dernière manifestation réelle d'un agent. `lastError` > `lastSeen` = en erreur (orchestrateur). */
+export interface PresenceInfo {
+  lastSeen: number;
+  /** Ce que le bot dit faire en ce moment (outil MCP set_status) */
+  activity?: { text: string; ts: number };
+  lastError?: number;
+  error?: string;
+}
+
+export type TaskStatus = "todo" | "doing" | "review" | "done" | "blocked";
+
+/** Une tâche du plan du projet (tenue à jour par Maestro, modifiable par Admin). */
+export interface Task {
+  id: string;
+  title: string;
+  /** id d'un bot, ou "human" */
+  owner: string;
+  status: TaskStatus;
+  branch: string | null;
+  updatedAt: number;
+}
+
+export interface RoomState {
+  /** Contexte du salon (objectif, règles, rôles) */
+  context: RoomContext;
+  /** Maestro + les bots enregistrés (registre Firestore `bots`) */
+  agents: Agent[];
+  /** Tous les bots du compte (pas seulement ceux de ce salon) : sert à choisir les participants */
+  accountBots: Agent[];
+  /** Bots invités dans ce salon ; null = salon sans liste (accueille tous les bots du compte) */
+  roomBotIds: string[] | null;
+  messages: Message[];
+  memory: MemoryFact[];
+  skills: Skill[];
+  /** Plan du projet de ce salon */
+  tasks: Task[];
+  /** id de l'agent → sa présence réelle (bots : appels MCP ; Maestro : appels à l'IA) */
+  presence: Record<string, PresenceInfo>;
+  turn: {
+    state: TurnState;
+    speakerId: string | null;
+    turnsSinceHuman: number;
+    /** Consigne de Maestro pour le bot qui a la parole (null = aucune) */
+    instruction?: string | null;
+    /** Compteur de session côté serveur : une interruption l'augmente pour périmer les étapes en cours */
+    epoch?: number;
+  };
+}

@@ -1,0 +1,32 @@
+import { AGENT_NAME } from "../config";
+import { HUMAN } from "./agents";
+import type { RoomStore } from "./store";
+
+/** Admin écrit dans le salon. Maestro (côté serveur) réagit à ce message : le navigateur ne pilote plus rien. */
+export function sendHumanMessage(store: RoomStore, text: string) {
+  const clean = text.trim();
+  if (clean) store.postMessage({ authorId: "human", kind: "text", text: clean });
+}
+
+/**
+ * « Interrompre » : on rend la main à Admin et on change d'epoch, ce qui périme toute étape de Maestro en cours
+ * côté serveur (elle s'arrête sans rien écrire) et refuse la réponse tardive d'un bot.
+ */
+export function interruptRoom(store: RoomStore) {
+  const t = store.getSnapshot().turn;
+  if (t.state === "idle" || t.state === "waiting_human") return;
+  store.setTurn({ state: "waiting_human", speakerId: null, instruction: null, epoch: (t.epoch ?? 0) + 1 });
+  store.postMessage({ authorId: "orchestrator", kind: "system", text: `${AGENT_NAME} · tour interrompu, la main est à ${HUMAN.name}.` });
+}
+
+/**
+ * Admin tranche une carte proposée par Maestro : « validated » dépose la décision en mémoire (texte éventuellement
+ * retouché), « rejected » l'écarte. Une carte déjà tranchée ne change plus.
+ */
+export function resolveProposal(store: RoomStore, id: string, verdict: "validated" | "rejected", editedText?: string) {
+  const card = store.getSnapshot().messages.find((m) => m.id === id);
+  if (!card || card.kind !== "proposal" || card.status !== "pending") return;
+  const text = editedText?.trim() || card.text;
+  store.updateMessage(id, { status: verdict, text });
+  if (verdict === "validated") store.addFact({ text: `Décision : ${text}`, source: `${HUMAN.name} (validé)`, kind: "decision" });
+}

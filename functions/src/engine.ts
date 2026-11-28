@@ -1,0 +1,429 @@
+import { AGENT_NAME, HUMAN_NAME } from "./config.js";
+import { contextToText, type RoomContext } from "./roomContext.js";
+import { formatPlan, isStatusRequest, mergeTasks, type PlanOps, type PlanTask, type TaskDraft } from "./plan.js";
+import { formatRestLabel, restFrom, type RestState } from "./rest.js";
+
+/**
+ * Moteur de Maestro, côté serveur. Plus rien ne dépend d'une page ouverte : chaque étape est déclenchée par un
+ * message Firestore (demande de l'humain, réponse d'un bot) et ne garde aucun état en mémoire.
+ *
+ * L'état vit dans `rooms/{id}.turn` et ne change que par des mises à jour conditionnelles (transactions) :
+ *  - `epoch` : compteur de session. Une nouvelle demande ou une interruption l'augmente ; toute étape en cours
+ *    qui trouve un autre epoch s'arrête sans rien écrire (elle est périmée).
+ *  - `handled` : dernier message traité, pour qu'une livraison en double d'un événement ne rejoue pas l'étape.
+ *  - `speakerId` : le bot qui a la parole ; « orchestrator » pendant que l'orchestrateur réfléchit ; null quand il vient de répondre.
+ */
+
+export const MAX_TURNS_WITHOUT_HUMAN = 5;
+/** Sous ce nombre de tours, pas de synthèse : un simple « tour terminé » suffit. */
+export const MIN_TURNS_FOR_SUMMARY = 2;
+/** Un bot qui ne répond pas dans ce délai est considéré absent. */
+export const BOT_TIMEOUT_MS = 90_000;
+/** Si Maestro lui-même reste « en réflexion » plus longtemps, c'est qu'une étape a planté : on rend la main. */
+export const ORCHESTRATOR_STUCK_MS = 150_000;
+/** Un bot qui annonce son activité (set_status) garde la parole tant qu'il la renouvelle dans ce délai… */
+export const ACTIVITY_GRACE_MS = 180_000;
+/** …mais jamais plus longtemps que ce plafond, pour qu'un bot bloqué ne garde pas le salon indéfiniment. */
+export const WORK_CAP_MS = 600_000;
+/** Un bot est en ligne s'il s'est manifesté depuis moins d'une minute. */
+export const PRESENCE_WINDOW_MS = 60_000;
+
+export interface Turn {
+  state: "idle" | "waiting_bot" | "waiting_human" | "summarizing";
+  speakerId: string | null;
+  turnsSinceHuman: number;
+  instruction: string | null;
+  epoch: number;
+  since: number;
+  handled: string | null;
+  lastSpeakerId: string | null;
+  errEpoch: number;
+}
+
+export const IDLE_TURN: Turn = {
+  state: "idle",
+  speakerId: null,
+  turnsSinceHuman: 0,
+  instruction: null,
+  epoch: 0,
+  since: 0,
+  handled: null,
+  lastSpeakerId: null,
+  errEpoch: -1,
+};
+
+export interface BotInfo {
+  id: string;
+  name: string;
+  role: string;
+  lastSeen: number;
+  /** Date de sa dernière activité annoncée (set_status) ; 0 = aucune */
+  activityTs?: number;
+  /** Repos déclaré (voir rest.ts) : fin (ms epoch) et raison ; absents = pas de repos */
+  restUntil?: number;
+  restReason?: string;
+}
+export interface Msg {
+  id: string;
+  authorId: string;
+  kind: string;
+  text: string;
+  ts: number;
+  /** Étiquettes d'actions jointes par un bot (branche, fichier, vérification…) */
+  chips?: { kind: string; label: string }[];
+}
+export interface BrainInput {
+  mode: "route" | "summarize" | "answer";
+  messages: { author: string; text: string }[];
+  turnsSinceHuman: number;
+  agents: { id: string; name: string; role: string }[];
+  /** Contexte du salon en texte (objectif, règles, rôles par nom de bot) ; "" = aucun */
+  context: string;
+  /** Règles durables de la mémoire partagée */
+  rules: string[];
+  /** Plan actuel du projet */
+  plan: { title: string; owner: string; status: string; branch: string | null }[];
+}
+export interface BrainDecision {
+  next: string | null;
+  reason?: string;
+  summary?: string;
+  say?: string;
+  proposals?: string[];
+  tasks?: TaskDraft[];
+  /** Réponse directe de Maestro quand on la mentionne (mode « answer »). */
+  reply?: string;
+}
+/** Le « cerveau » (l'IA configurée). Lève une erreur en cas de panne : le moteur l'annonce puis continue en mode simple. */
+export interface Brain {
+  decide(input: BrainInput): Promise<BrainDecision>;
+}
+
+export interface RoomPort {
+  /** Mise à jour atomique du tour : `fn` reçoit l'état actuel et renvoie le changement, ou null pour ne rien faire. */
+  update(fn: (t: Turn) => Partial<Turn> | null): Promise<Turn | null>;
+  turn(): Promise<Turn>;
+  messages(): Promise<Msg[]>;
+  bots(): Promise<BotInfo[]>;
+  /** Écrit un message au nom de Maestro. */
+  post(m: { kind: "text" | "system" | "proposal"; text: string; status?: "pending" }): Promise<void>;
+  addFact(f: { text: string; source: string; kind?: string }): Promise<void>;
+  /** Contexte du salon (objectif, règles, rôles) ; null = aucun. */
+  context(): Promise<RoomContext | null>;
+  /** Règles durables de la mémoire (faits de type « rule »). */
+  rules(): Promise<string[]>;
+  /** Le plan du projet de ce salon */
+  tasks(): Promise<PlanTask[]>;
+  saveTasks(ops: PlanOps): Promise<void>;
+}
+
+/** Les raisons de l'IA sont des phrases entières : dans une pastille, on les garde courtes. */
+export const short = (s: string, max = 90) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
+
+/**
+ * Le tour d'un bot est-il expiré ? Sans activité annoncée : 90 s. Avec une activité annoncée pendant ce tour :
+ * il est au travail, il garde la parole tant qu'il la renouvelle (180 s) et dans la limite de 10 minutes.
+ * Maestro lui-même : 150 s (une étape qui a planté).
+ */
+export function turnExpired(t: Pick<Turn, "speakerId" | "since">, speaker: BotInfo | undefined, now: number): boolean {
+  if (t.speakerId === "orchestrator") return now - t.since > ORCHESTRATOR_STUCK_MS;
+  const working = (speaker?.activityTs ?? 0) > t.since;
+  if (!working) return now - t.since > BOT_TIMEOUT_MS;
+  return now - (speaker?.activityTs ?? 0) > ACTIVITY_GRACE_MS || now - t.since > WORK_CAP_MS;
+}
+
+/** Marque du message de relais : sert aussi à ne relayer qu'une fois par session. */
+export const RELAY_MARK = "prend le relais";
+
+/** Consigne du bot relayé : celle de Maestro si elle existe, précédée du contexte du relais. */
+export const relayInstruction = (previous: string | null) =>
+  `Relais : le bot précédent ne répondait plus, reprends la demande de ${HUMAN_NAME} depuis le fil.${previous ? ` Consigne d'origine : ${previous}` : ""}`;
+
+/** « @Nom » dans le texte, sans tenir compte de la casse (le nom est un réglage : rien n'est écrit en dur). */
+export const mentionsName = (text: string, name: string) => {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|\\s)@${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
+};
+
+/** La « session » = tout ce qui suit la dernière demande de l'humain (elle comprise). */
+export function sessionMessages(messages: Msg[]): Msg[] {
+  const lastHuman = messages.map((m) => m.authorId === "human").lastIndexOf(true);
+  return lastHuman < 0 ? messages : messages.slice(lastHuman);
+}
+
+interface Choice {
+  id?: string;
+  reason?: string;
+  say?: string;
+}
+
+export class Engine {
+  constructor(
+    private port: RoomPort,
+    private brain: Brain | null,
+    private now: () => number = Date.now,
+  ) {}
+
+  // ---------- entrées ----------
+
+  /** Nouvelle demande de l'humain : elle prend la main sur tout ce qui était en cours. */
+  async onHuman(msg: Msg): Promise<void> {
+    const t = await this.port.update((t) =>
+      t.handled === msg.id
+        ? null
+        : { state: "waiting_bot", speakerId: "orchestrator", instruction: null, turnsSinceHuman: 0, epoch: t.epoch + 1, since: this.now(), handled: msg.id, lastSpeakerId: null },
+    );
+    if (!t) return; // déjà traité (livraison en double)
+    const bots = await this.port.bots();
+    // Un bot en repos ne reçoit jamais la parole, même mentionné : la demande reste dans le fil et lui sera présentée à son retour.
+    const mentioned = bots.find((b) => msg.text.toLowerCase().includes(`@${b.name.toLowerCase()}`));
+    const rest = mentioned ? this.rest(mentioned) : null;
+    if (mentioned && rest) {
+      await this.note(`${mentioned.name} est en repos ${formatRestLabel(rest.until, this.now())}${rest.reason ? ` (${rest.reason})` : ""} : ta demande reste dans le fil, elle lui sera présentée à son retour.`);
+      await this.release(t.epoch);
+      return;
+    }
+    // « Où on en est ? » : Maestro répond lui-même avec le plan, sans donner la parole à un bot (sauf si un bot est mentionné).
+    if (isStatusRequest(msg.text) && !bots.some((b) => msg.text.toLowerCase().includes(`@${b.name.toLowerCase()}`))) {
+      const names = Object.fromEntries(bots.map((b) => [b.id, b.name]));
+      await this.port.post({ kind: "text", text: formatPlan(await this.port.tasks(), names) });
+      await this.release(t.epoch);
+      return;
+    }
+    // @Maestro seule (sans bot mentionné) : il répond lui-même, en chef de projet, sans donner la parole à un bot.
+    const mentionsBot = bots.some((b) => msg.text.toLowerCase().includes(`@${b.name.toLowerCase()}`));
+    if (mentionsName(msg.text, AGENT_NAME) && !mentionsBot) {
+      await this.answerDirectly(t.epoch, bots);
+      return;
+    }
+    const first = await this.pickFirstSpeaker(msg.text, bots, t.epoch);
+    await this.proceed(t.epoch, first, 0, bots);
+  }
+
+  /** Un bot vient de poster sa réponse (le serveur MCP a libéré la parole). */
+  async onBotReply(msg: Msg): Promise<void> {
+    const t = await this.port.update((t) =>
+      t.state === "waiting_bot" && t.speakerId === null && t.handled !== msg.id && t.lastSpeakerId === msg.authorId
+        ? { speakerId: "orchestrator", handled: msg.id, turnsSinceHuman: t.turnsSinceHuman + 1, instruction: null, since: this.now() }
+        : null,
+    );
+    if (!t) return; // réponse tardive, périmée, ou déjà traitée
+    const bots = await this.port.bots();
+    if (t.turnsSinceHuman >= MAX_TURNS_WITHOUT_HUMAN) return this.conclude(t.epoch, t.turnsSinceHuman, undefined);
+    const next = await this.routeAfterReply(bots, msg.authorId, t, t.epoch);
+    await this.proceed(t.epoch, next, t.turnsSinceHuman, bots);
+  }
+
+  /**
+   * Appelé chaque minute : si un bot ne répond plus, Maestro passe la consigne à un autre bot en ligne
+   * (un seul relais par session, dans la limite des tours sans humain) ; sinon la main est rendue à Admin.
+   * Maestro qui reste bloquée n'est jamais relayée.
+   */
+  async checkTimeout(): Promise<boolean> {
+    let who: string | null = null;
+    let orchestratorStuck = false;
+    let relay: BotInfo | null = null;
+    const bots = await this.port.bots();
+    const alreadyRelayed = sessionMessages(await this.port.messages()).some((m) => m.kind === "system" && m.text.includes(RELAY_MARK));
+    const t = await this.port.update((t) => {
+      if (t.state !== "waiting_bot" || !t.speakerId) return null;
+      if (!turnExpired(t, bots.find((b) => b.id === t.speakerId), this.now())) return null;
+      const stuck = t.speakerId === "orchestrator";
+      who = t.speakerId;
+      orchestratorStuck = stuck;
+      relay = stuck || alreadyRelayed || t.turnsSinceHuman + 1 >= MAX_TURNS_WITHOUT_HUMAN ? null : (bots.find((b) => b.id !== t.speakerId && this.isAvailable(b)) ?? null);
+      if (relay) {
+        const next: BotInfo = relay;
+        // Le relais compte comme un tour : la limite des 5 tours sans humain borne les relais.
+        return { state: "waiting_bot", speakerId: next.id, lastSpeakerId: next.id, turnsSinceHuman: t.turnsSinceHuman + 1, instruction: relayInstruction(t.instruction), epoch: t.epoch + 1, since: this.now() };
+      }
+      return { state: "waiting_human", speakerId: null, instruction: null, epoch: t.epoch + 1, since: this.now() };
+    });
+    if (!t) return false;
+    const name = await this.nameOf(who!);
+    const next = relay as BotInfo | null;
+    if (next) await this.note(`${name} ne répond plus, ${next.name} ${RELAY_MARK} (même demande, reprends depuis le fil).`);
+    else await this.note(orchestratorStuck ? `tour interrompu (un incident côté serveur). La main est à ${HUMAN_NAME}.` : `${name} n'a pas répondu (est-il connecté ?). La main est à ${HUMAN_NAME}.`);
+    return true;
+  }
+
+  // ---------- étapes ----------
+
+  /** Passe la parole à `next` (ou conclut). `epoch` : si la session a changé entre-temps, on s'arrête sans rien écrire. */
+  private async proceed(epoch: number, next: Choice, turns: number, bots: BotInfo[]): Promise<void> {
+    if (!next.id) return this.conclude(epoch, turns, next.reason);
+    if (turns >= MAX_TURNS_WITHOUT_HUMAN) return this.conclude(epoch, turns, undefined);
+
+    const bot = bots.find((b) => b.id === next.id);
+    const rest = bot ? this.rest(bot) : null;
+    if (bot && rest) {
+      // Pas d'attente non plus pour un bot en repos : la demande reste dans le fil, elle lui sera présentée à son retour.
+      if (!(await this.current(epoch))) return;
+      await this.note(`${bot.name} est en repos ${formatRestLabel(rest.until, this.now())}${rest.reason ? ` (${rest.reason})` : ""} : la demande lui sera présentée à son retour. La main est à ${HUMAN_NAME}.`);
+      await this.release(epoch);
+      return;
+    }
+    if (!bot || !this.isOnline(bot)) {
+      // Pas d'attente de 90 s pour un bot qu'on sait absent.
+      if (!(await this.current(epoch))) return;
+      await this.note(`${bot?.name ?? next.id} est hors ligne (aucune manifestation depuis plus d'une minute). La main est à ${HUMAN_NAME}.`);
+      await this.release(epoch);
+      return;
+    }
+
+    if (!(await this.current(epoch))) return;
+    // La consigne est publiée AVANT d'être posée dans le tour : le bot la voit aussi dans le fil.
+    if (next.say) await this.port.post({ kind: "text", text: next.say });
+    else await this.note(`la parole passe à ${bot.name}${next.reason ? ` — ${short(next.reason)}` : ""}`);
+    await this.port.update((t) =>
+      t.epoch === epoch ? { state: "waiting_bot", speakerId: bot.id, lastSpeakerId: bot.id, instruction: next.say ?? null, since: this.now() } : null,
+    );
+  }
+
+  /** Fin de session : synthèse (déposée en mémoire) si la conversation a compté, sinon simple « tour terminé ». */
+  private async conclude(epoch: number, turns: number, reason: string | undefined): Promise<void> {
+    const capped = turns >= MAX_TURNS_WITHOUT_HUMAN;
+    if (capped || turns >= MIN_TURNS_FOR_SUMMARY) {
+      const ok = await this.port.update((t) => (t.epoch === epoch ? { state: "summarizing", speakerId: "orchestrator", instruction: null, since: this.now() } : null));
+      if (!ok) return;
+      const bots = await this.port.bots();
+      const decided = await this.askBrain("summarize", turns, bots, epoch);
+      if (!(await this.current(epoch))) return;
+      const summary = decided?.summary;
+      if (summary) {
+        await this.note(`Synthèse : ${summary}`);
+        await this.port.addFact({ text: `Synthèse : ${summary}`, source: AGENT_NAME, kind: "state" });
+        await this.applyTasks(decided?.tasks ?? []);
+        // Maestro propose, l'humain dispose : chaque proposition devient une carte à valider.
+        for (const p of decided?.proposals ?? []) await this.port.post({ kind: "proposal", text: p, status: "pending" });
+        await this.release(epoch);
+        return;
+      }
+      if (capped) {
+        await this.note(`${MAX_TURNS_WITHOUT_HUMAN} tours sans humain : je m'arrête et j'attends ta réponse.`);
+        await this.release(epoch);
+        return;
+      }
+    }
+    if (!(await this.current(epoch))) return;
+    await this.note(`tour terminé${reason ? ` (${short(reason)})` : ""}, la main est à ${HUMAN_NAME}.`);
+    await this.release(epoch);
+  }
+
+  /** L'humain s'adresse à Maestro : réponse de l'IA en son nom, et cartes à valider si elle en propose. */
+  private async answerDirectly(epoch: number, bots: BotInfo[]): Promise<void> {
+    const decided = await this.askBrain("answer", 0, bots, epoch);
+    if (!(await this.current(epoch))) return;
+    if (decided?.reply) {
+      await this.port.post({ kind: "text", text: decided.reply });
+      for (const p of decided.proposals ?? []) await this.port.post({ kind: "proposal", text: p, status: "pending" });
+    } else if (!decided) {
+      await this.note("je ne peux pas te répondre pour l'instant (IA indisponible). Demande « où on en est ? » : je réponds avec le plan.");
+    } else {
+      await this.note("je n'ai pas de réponse à te donner là-dessus : reformule, ou mentionne un bot.");
+    }
+    await this.release(epoch);
+  }
+
+  /** Met le plan à jour d'après la synthèse de l'IA, et le dit dans le chat. */
+  private async applyTasks(drafts: TaskDraft[]): Promise<void> {
+    if (!drafts.length) return;
+    const ops = mergeTasks(await this.port.tasks(), drafts);
+    if (!ops.create.length && !ops.update.length) return;
+    await this.port.saveTasks(ops);
+    const parts = [ops.create.length ? `${ops.create.length} nouvelle${ops.create.length > 1 ? "s" : ""}` : "", ops.update.length ? `${ops.update.length} mise${ops.update.length > 1 ? "s" : ""} à jour` : ""].filter(Boolean);
+    await this.note(`plan mis à jour (${parts.join(", ")}).`);
+  }
+
+  private async pickFirstSpeaker(text: string, bots: BotInfo[], epoch: number): Promise<Choice> {
+    const lower = text.toLowerCase();
+    const mentioned = bots.find((b) => lower.includes(`@${b.name.toLowerCase()}`));
+    if (mentioned) return { id: mentioned.id, reason: `mentionné par ${HUMAN_NAME}` }; // une @mention explicite l'emporte (le repos est traité dans onHuman)
+
+    const online = bots.filter((b) => this.isAvailable(b));
+    if (online.length === 0) return { reason: bots.some((b) => this.isOnline(b)) ? "tous les bots en ligne sont en repos" : "aucun bot en ligne" };
+    if (online.length === 1) return { id: online[0].id, reason: "seul bot en ligne" }; // inutile de solliciter l'IA
+
+    const decided = await this.askBrain("route", 0, bots, epoch);
+    if (decided?.next && online.some((b) => b.id === decided.next)) return { id: decided.next, reason: decided.reason, say: decided.say };
+    const nameOf = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
+    const why = !decided
+      ? "mode simple"
+      : decided.next
+        ? `${nameOf(decided.next)} est hors ligne`
+        : `l'IA n'a désigné personne${decided.reason ? ` : ${short(decided.reason, 70)}` : ""}`;
+    return { id: online[0].id, reason: `choix par défaut (${why})` };
+  }
+
+  /** Après une réponse : l'IA tranche s'il est là ; sinon la session se termine (les bots MCP ne passent pas la main eux-mêmes). */
+  private async routeAfterReply(bots: BotInfo[], speaker: string, turn: Turn, epoch: number): Promise<Choice> {
+    const online = bots.filter((b) => this.isAvailable(b));
+    if (online.every((b) => b.id === speaker)) return { reason: "aucun autre bot en ligne" }; // personne d'autre : pas d'appel à l'IA
+    const decided = await this.askBrain("route", turn.turnsSinceHuman, bots, epoch);
+    if (!decided) return {};
+    const valid = !!decided.next && online.some((b) => b.id === decided.next);
+    return { id: valid ? decided.next! : undefined, reason: decided.reason, say: valid ? decided.say : undefined };
+  }
+
+  /** null = pas de cerveau ou panne : l'appelant retombe sur le comportement sans IA (et la panne est annoncée une fois par session). */
+  private async askBrain(mode: "route" | "summarize" | "answer", turns: number, bots: BotInfo[], epoch: number): Promise<BrainDecision | null> {
+    if (!this.brain) return null;
+    const names = new Map(bots.map((b) => [b.id, b.name]));
+    const author = (id: string) => (id === "human" ? HUMAN_NAME : id === "orchestrator" ? AGENT_NAME : (names.get(id) ?? id));
+    const candidates = mode === "route" ? bots.filter((b) => this.isAvailable(b)) : bots;
+    try {
+      const messages = sessionMessages(await this.port.messages()).filter((m) => m.kind === "text");
+      const plan = (await this.port.tasks()).map((t) => ({ title: t.title, owner: t.owner, status: t.status, branch: t.branch }));
+      return await this.brain.decide({
+        mode,
+        turnsSinceHuman: turns,
+        messages: messages.map((m) => ({ author: author(m.authorId), text: m.chips?.length ? `${m.text} [actions : ${m.chips.map((c) => `${c.kind}: ${c.label}`).join(" ; ")}]` : m.text })),
+        plan,
+        context: contextToText(await this.port.context(), (id) => names.get(id) ?? id),
+        rules: await this.port.rules(),
+        agents: candidates.map((b) => {
+          const rest = this.rest(b);
+          return { id: b.id, name: b.name, role: rest ? `${b.role} (en repos ${formatRestLabel(rest.until, this.now())}, ne pas désigner)` : b.role };
+        }),
+      });
+    } catch (e) {
+      console.error(`Cerveau de ${AGENT_NAME} indisponible`, e);
+      const first = await this.port.update((t) => (t.epoch === epoch && t.errEpoch !== epoch ? { errEpoch: epoch } : null));
+      if (first) await this.note(`IA en erreur (${(e as Error).message || "cause inconnue"}) : je continue en mode simple.`);
+      return null;
+    }
+  }
+
+  // ---------- utilitaires ----------
+
+  private isOnline(b: BotInfo) {
+    return this.now() - b.lastSeen < PRESENCE_WINDOW_MS;
+  }
+
+  /** Le repos en cours de ce bot (null = pas de repos, ou repos déjà terminé : le réveil est automatique). */
+  private rest(b: BotInfo): RestState | null {
+    return restFrom(b, this.now());
+  }
+
+  /** Désignable par Maestro : en ligne ET pas en repos. */
+  private isAvailable(b: BotInfo) {
+    return this.isOnline(b) && !this.rest(b);
+  }
+
+  /** La session `epoch` est-elle toujours la session courante ? */
+  private async current(epoch: number) {
+    return (await this.port.turn()).epoch === epoch;
+  }
+
+  private async release(epoch: number): Promise<void> {
+    await this.port.update((t) => (t.epoch === epoch ? { state: "waiting_human", speakerId: null, instruction: null, since: this.now() } : null));
+  }
+
+  private note(text: string) {
+    return this.port.post({ kind: "system", text: `${AGENT_NAME} · ${text}` });
+  }
+
+  private async nameOf(id: string) {
+    return (await this.port.bots()).find((b) => b.id === id)?.name ?? id;
+  }
+}
