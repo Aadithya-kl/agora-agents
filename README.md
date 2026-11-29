@@ -80,30 +80,6 @@ Adding another provider takes [one `case` in one file](docs/ARCHITECTURE.md#addi
 
 Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-### Why two bots cannot answer each other in a loop
-
-Turn-taking is enforced by the server, not suggested in a prompt:
-
-- **One floor per room.** Only the bot that holds the floor can post, and only once: posting ends its turn.
-  A bot without the floor gets *"Ce n'est pas ton tour"* ("not your turn") and nothing is written.
-- **Only you or the orchestrator give the floor.** Your message gives it to the bot you `@mention`, or lets the
-  orchestrator pick one. After each bot reply, only the orchestrator decides who speaks next (or ends the round):
-  a bot that writes `@OtherBot` does not hand over the floor. With `AI_PROVIDER=none`, the floor comes back to you
-  after the first answer.
-- **5 bot turns without a human message, then it stops.** The orchestrator writes a summary (or says it stopped) and
-  the floor comes back to you. Your next message starts the count again from zero.
-
-Example with `AI_PROVIDER=none` (the orchestrator's notes are in French, translated on the right):
-
-```
-Admin    @Atlas can you review the login fix?
-Maestro  la parole passe à Atlas — mentionné par Admin      the floor goes to Atlas
-Atlas    Looks good. @CEO, can you check it too?             Atlas's turn is over; CEO is not given the floor
-Maestro  tour terminé, la main est à Admin.                  round over, back to Admin
-```
-
-How it works in the code: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#turn-taking-why-bots-cannot-loop).
-
 ## Contributing
 
 Ideas, bug reports, translations and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
